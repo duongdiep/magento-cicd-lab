@@ -100,11 +100,18 @@ jobs:
           ROOT: ${{ secrets.STAGING_PATH }}
           RUN_ID: ${{ github.run_id }}
           STAGING_PHP_BIN: ${{ vars.STAGING_PHP_BIN }}
+          STAGING_HEALTH_URL: ${{ vars.STAGING_HEALTH_URL }}
         run: |
           set -euo pipefail
 
           if [[ "$STAGING_PHP_BIN" != /* ]]; then
             echo "STAGING_PHP_BIN must be set to an absolute PHP CLI path." >&2
+            exit 1
+          fi
+
+          health_url_pattern='^https://[[:alnum:]]([[:alnum:].-]*[[:alnum:]])?(:[0-9]{1,5})?([/?][^[:space:][:cntrl:]#]*)?$'
+          if [[ ! "$STAGING_HEALTH_URL" =~ $health_url_pattern ]]; then
+            echo "::error::STAGING_HEALTH_URL must be an absolute HTTPS storefront URL without user info or a fragment."
             exit 1
           fi
 
@@ -122,6 +129,7 @@ jobs:
           }
 
           REMOTE_ARGS="$(shell_quote "$ROOT") $(shell_quote "$RUN_ID") $(shell_quote "$STAGING_PHP_BIN")"
+          DEPLOY_ARGS="$REMOTE_ARGS $(shell_quote "$STAGING_HEALTH_URL")"
           REMOTE_PACKAGE="$(shell_quote "$ROOT/var/cicd/releases/$RUN_ID/training.tar.gz")"
 
           echo "Packaging Training modules..."
@@ -184,12 +192,13 @@ jobs:
           echo "Starting Magento deployment..."
 
           ssh $SSH_OPTS -p "$PORT" "$USER@$HOST" \
-            "bash -s -- $REMOTE_ARGS" <<'REMOTE'
+            "bash -s -- $DEPLOY_ARGS" <<'REMOTE'
           set -Eeuo pipefail
 
           ROOT="$1"
           RUN_ID="$2"
           PHP_BIN="$3"
+          HEALTH_URL="$4"
 
           cd "$ROOT"
 
@@ -201,6 +210,99 @@ jobs:
           BACKUP="var/cicd/backups/backup-training-$RUN_ID.tar.gz"
 
           EXISTED=0
+
+          check_http() (
+            local phase="$1" probe_dir separator='?' attempt status curl_status
+            # The caller handles probe failures after retries are complete.
+            trap - ERR
+            if ! probe_dir="$(mktemp -d)"; then
+              echo "::error::$phase HTTP probe could not create temporary files."
+              return 1
+            fi
+            trap 'rm -rf "$probe_dir"' EXIT
+            [[ "$HEALTH_URL" != *\?* ]] || separator='&'
+
+            for attempt in 1 2 3; do
+              curl_status=0
+              status="$(curl --disable --silent --globoff --proto '=https' \
+                --connect-timeout 5 --max-time 20 --compressed \
+                --header 'Cache-Control: no-cache, no-store, max-age=0' \
+                --header 'Pragma: no-cache' \
+                --dump-header "$probe_dir/headers" --output "$probe_dir/body" \
+                --write-out '%{http_code}' \
+                --url "${HEALTH_URL}${separator}_cicd_probe=$RUN_ID-$phase-$$-$attempt-$RANDOM" \
+                2>/dev/null)" || curl_status=$?
+
+              if [[ "$curl_status" == 0 && "$status" == 200 ]]; then
+                if grep -Eiq '^(cf-cache-status|x-magento-cache-debug):[[:space:]]*(HIT|STALE|UPDATING|REVALIDATED)([[:space:]]|$)|^age:[[:space:]]*0*[1-9]' "$probe_dir/headers"; then
+                  echo "::error::$phase HTTP probe received a cached storefront response."
+                  return 1
+                fi
+                if grep -Eiq '^content-type:[[:space:]]*text/html([[:space:];]|$)' "$probe_dir/headers" &&
+                   grep -Eiq '<(html|!doctype[[:space:]]+html)([[:space:]>])' "$probe_dir/body" &&
+                   grep -Eq 'text/x-magento-init|data-mage-init=' "$probe_dir/body"; then
+                  echo "$phase storefront probe passed (HTTP 200 with Magento markup)."
+                  return 0
+                fi
+                echo "::error::$phase HTTP 200 response lacked expected Magento storefront HTML."
+                return 1
+              fi
+
+              if [[ "$curl_status" =~ ^(5|6|7|18|28|52|55|56)$ ||
+                    ( "$curl_status" == 0 && "$status" =~ ^(408|429|5[0-9][0-9])$ ) ]]; then
+                echo "::warning::$phase HTTP probe attempt $attempt/3 failed (curl $curl_status, HTTP $status)."
+                if [[ "$attempt" != 3 ]]; then
+                  sleep 5 || return 1
+                fi
+              else
+                echo "::error::$phase HTTP probe failed (curl $curl_status, HTTP $status)."
+                return 1
+              fi
+            done
+            echo "::error::$phase HTTP probe exhausted all three attempts."
+            return 1
+          )
+
+          check_health() {
+            local phase="$1" maintenance db_status=0
+
+            if ! "$PHP_BIN" bin/magento --version >/dev/null 2>&1; then
+              echo "::error::$phase Magento CLI bootstrap failed."
+              return 1
+            fi
+            if ! maintenance="$(trap - ERR; "$PHP_BIN" bin/magento maintenance:status --no-ansi 2>/dev/null)" ||
+               ! grep -Eq '^Status: maintenance mode is not active[[:space:]]*$' <<< "$maintenance"; then
+              echo "::error::$phase Magento maintenance mode is active or its status could not be verified."
+              return 1
+            fi
+            check_http "$phase" || return 1
+
+            "$PHP_BIN" bin/magento setup:db:status >/dev/null 2>&1 || db_status=$?
+            case "$db_status" in
+              0) echo "$phase database schema is up to date (exit 0)." ;;
+              2)
+                if [[ "$phase" == post-deployment && "$BASELINE_DB_STATUS" == 0 ]]; then
+                  echo "::error::Database schema regressed from exit 0 to exit 2 after deployment."
+                  return 1
+                fi
+                echo "::warning::$phase health is DEGRADED. The pre-existing database schema mismatch is reported by setup:db:status (exit 2)."
+                ;;
+              *)
+                echo "::error::$phase database schema status command failed unexpectedly (exit $db_status)."
+                return 1
+                ;;
+            esac
+
+            if [[ "$phase" == pre-deployment ]]; then
+              BASELINE_DB_STATUS="$db_status"
+            fi
+            if [[ "$db_status" == 0 ]]; then
+              echo "$phase health passed."
+            fi
+          }
+
+          echo "Capturing pre-deployment health baseline..."
+          check_health pre-deployment || exit 1
 
           echo "Extracting new code..."
 
@@ -218,7 +320,10 @@ jobs:
           fi
 
           rollback() {
+            local failure_status="$?"
+            trap - ERR
             echo "DEPLOY FAILED - ROLLBACK"
+            echo "WARNING: Code rollback does not restore database changes."
 
             if [ -d "$OLD_DIR" ]; then
               rm -rf "$MODULE_DIR"
@@ -231,7 +336,7 @@ jobs:
 
             "$PHP_BIN" bin/magento cache:clean || true
 
-            echo "WARNING: Database changes are not rolled back"
+            exit "$failure_status"
           }
 
           trap rollback ERR
@@ -253,6 +358,9 @@ jobs:
   
           echo "Cleaning Magento cache..."
           "$PHP_BIN" bin/magento cache:clean
+
+          echo "Checking post-deployment health..."
+          check_health post-deployment || false
 
           echo "Deployment successful!"
 
