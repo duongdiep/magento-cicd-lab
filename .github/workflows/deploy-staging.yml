@@ -101,8 +101,18 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           STAGING_PHP_BIN: ${{ vars.STAGING_PHP_BIN }}
           STAGING_HEALTH_URL: ${{ vars.STAGING_HEALTH_URL }}
+          STAGING_TEST_FORCE_HEALTH_FAILURE: ${{ vars.STAGING_TEST_FORCE_HEALTH_FAILURE }}
         run: |
           set -euo pipefail
+
+          FORCE_HEALTH_FAILURE="${STAGING_TEST_FORCE_HEALTH_FAILURE:-false}"
+          case "$FORCE_HEALTH_FAILURE" in
+            false|true) ;;
+            *)
+              echo "::error::STAGING_TEST_FORCE_HEALTH_FAILURE must be empty, false, or true."
+              exit 1
+              ;;
+          esac
 
           if [[ "$STAGING_PHP_BIN" != /* ]]; then
             echo "STAGING_PHP_BIN must be set to an absolute PHP CLI path." >&2
@@ -129,7 +139,7 @@ jobs:
           }
 
           REMOTE_ARGS="$(shell_quote "$ROOT") $(shell_quote "$RUN_ID") $(shell_quote "$STAGING_PHP_BIN")"
-          DEPLOY_ARGS="$REMOTE_ARGS $(shell_quote "$STAGING_HEALTH_URL")"
+          DEPLOY_ARGS="$REMOTE_ARGS $(shell_quote "$STAGING_HEALTH_URL") $(shell_quote "$FORCE_HEALTH_FAILURE")"
           REMOTE_PACKAGE="$(shell_quote "$ROOT/var/cicd/releases/$RUN_ID/training.tar.gz")"
 
           echo "Packaging Training modules..."
@@ -199,6 +209,7 @@ jobs:
           RUN_ID="$2"
           PHP_BIN="$3"
           HEALTH_URL="$4"
+          FORCE_HEALTH_FAILURE="$5"
 
           cd "$ROOT"
 
@@ -210,6 +221,52 @@ jobs:
           BACKUP="var/cicd/backups/backup-training-$RUN_ID.tar.gz"
 
           EXISTED=0
+          ORIGINAL_CHECKSUM=
+
+          training_checksum() {
+            "$PHP_BIN" -r '
+              function hashTree($hash, $root, $relative = "") {
+                  $entries = scandir($root . "/" . $relative, SCANDIR_SORT_NONE);
+                  if ($entries === false) {
+                      return false;
+                  }
+                  sort($entries, SORT_STRING);
+                  foreach ($entries as $name) {
+                      if ($name === "." || $name === "..") {
+                          continue;
+                      }
+                      $path = $relative . $name;
+                      $file = $root . "/" . $path;
+                      if (is_link($file)) {
+                          $type = "link";
+                          $value = readlink($file);
+                      } elseif (is_dir($file)) {
+                          hash_update($hash, serialize([$path, "directory"]));
+                          if (!hashTree($hash, $root, $path . "/")) {
+                              return false;
+                          }
+                          continue;
+                      } elseif (is_file($file)) {
+                          $type = "file";
+                          $value = hash_file("sha256", $file);
+                      } else {
+                          return false;
+                      }
+                      if ($value === false) {
+                          return false;
+                      }
+                      hash_update($hash, serialize([$path, $type, $value]));
+                  }
+                  return true;
+              }
+
+              $hash = hash_init("sha256");
+              if (!hashTree($hash, $argv[1])) {
+                  exit(1);
+              }
+              echo hash_final($hash);
+            ' -- "$MODULE_DIR" 2>/dev/null
+          }
 
           check_http() (
             local phase="$1" probe_dir separator='?' attempt status curl_status
@@ -314,27 +371,56 @@ jobs:
           echo "Backing up existing code..."
 
           if [ -d "$MODULE_DIR" ]; then
+            if ! ORIGINAL_CHECKSUM="$(training_checksum)"; then
+              echo "::error::Could not calculate Training SHA-256 before replacement."
+              exit 1
+            fi
+            echo "Training SHA-256 before replacement: $ORIGINAL_CHECKSUM"
             tar -czf "$BACKUP" -C app/code Training
             EXISTED=1
             echo "Backup created: $BACKUP"
+          else
+            echo "Training SHA-256 before replacement: directory absent"
           fi
 
           rollback() {
-            local failure_status="$?"
+            local failure_status="$?" restored_checksum
             trap - ERR
             echo "DEPLOY FAILED - ROLLBACK"
             echo "WARNING: Code rollback does not restore database changes."
 
             if [ -d "$OLD_DIR" ]; then
-              rm -rf "$MODULE_DIR"
-              mv "$OLD_DIR" "$MODULE_DIR"
+              if ! rm -rf "$MODULE_DIR" || ! mv "$OLD_DIR" "$MODULE_DIR"; then
+                echo "::error::Rollback verification failed. The previous Training directory could not be restored."
+                exit "$failure_status"
+              fi
               echo "Previous Training directory restored"
             elif [ "$EXISTED" = "0" ]; then
-              rm -rf "$MODULE_DIR"
-              echo "New Training directory removed"
+              if ! rm -rf "$MODULE_DIR"; then
+                echo "::error::Rollback verification failed. The new Training directory could not be removed."
+                exit "$failure_status"
+              fi
             fi
 
             "$PHP_BIN" bin/magento cache:clean || true
+
+            if [ "$EXISTED" = "1" ]; then
+              if ! restored_checksum="$(training_checksum)"; then
+                echo "::error::Rollback verification failed. Could not calculate the restored Training SHA-256."
+              else
+                echo "Training SHA-256 after rollback: $restored_checksum"
+                if [[ "$restored_checksum" == "$ORIGINAL_CHECKSUM" ]]; then
+                  echo "Rollback verified. The restored Training checksum matches the original."
+                else
+                  echo "::error::Rollback verification failed. The restored Training checksum does not match the original."
+                fi
+              fi
+            elif [[ ! -e "$MODULE_DIR" && ! -L "$MODULE_DIR" ]]; then
+              echo "Training SHA-256 after rollback: directory absent"
+              echo "Rollback verified. The Training directory is absent as before deployment."
+            else
+              echo "::error::Rollback verification failed. The Training directory should be absent."
+            fi
 
             exit "$failure_status"
           }
@@ -349,6 +435,12 @@ jobs:
 
           mv "$RELEASE/Training" "$MODULE_DIR"
 
+          if ! deployed_checksum="$(trap - ERR; training_checksum)"; then
+            echo "::error::Could not calculate Training SHA-256 after replacement."
+            false
+          fi
+          echo "Training SHA-256 after replacement: $deployed_checksum"
+
           echo "Running Magento setup:upgrade..."
           "$PHP_BIN" bin/magento setup:upgrade
 
@@ -361,6 +453,11 @@ jobs:
 
           echo "Checking post-deployment health..."
           check_health post-deployment || false
+
+          if [[ "$FORCE_HEALTH_FAILURE" == true ]]; then
+            echo "::error::Controlled staging failure requested after post-deployment health validation."
+            false
+          fi
 
           echo "Deployment successful!"
 
